@@ -1,7 +1,7 @@
 #include "clientlog.h"
 #include <wincrypt.h>
 
-#define CERTIFICATES_ROW_SIZE (1024)
+#define CERTIFICATES_ROW_SIZE (2048)
 
 typedef struct {
     DWORD PublicKeySize;
@@ -14,6 +14,7 @@ typedef struct {
     CHAR *StoreLocation;
     CHAR *SignatureAlgorithm;
     CHAR *Fingerprint;
+    CHAR *FingerprintSHA256;
     CHAR *SerialNumber;
 } Certificate;
 
@@ -48,6 +49,7 @@ LPSTR certificates_PrettyCertificate(Certificate *c, LPSTR out) {
              "\nKey Size:           \t%lu"
              "\nSignature Algorithm:\t%s"
              "\nFinger Print:       \t%s"
+             "\nFinger Print SHA256:\t%s"
              "\nSerial Number:      \t%s",
              c->FriendlyName,
              clog_utils_PrettySystemtime(&validFrom, clog_utils_TIMESTAMP_DATETIME, validFromBuf, 64),
@@ -59,6 +61,7 @@ LPSTR certificates_PrettyCertificate(Certificate *c, LPSTR out) {
              c->PublicKeySize,
              c->SignatureAlgorithm,
              c->Fingerprint,
+             c->FingerprintSHA256,
              c->SerialNumber);
     return out;
 }
@@ -178,7 +181,7 @@ void clog_certificates(clog_Arena scratch) {
         DWORD issuerSize = CertGetNameStringA(ctx, CERT_NAME_RDN_TYPE, CERT_NAME_ISSUER_FLAG | CERT_NAME_DISABLE_IE4_UTF8_FLAG, &getNameStringType, NULL, 0);
         c.Issuer = clog_ArenaAlloc(&scratch, void, issuerSize);
         LOG_DEBUG("\tcertificates.c: \tGetting issuer RD.");
-        CertGetNameString(ctx, CERT_NAME_RDN_TYPE, CERT_NAME_DISABLE_IE4_UTF8_FLAG, &getNameStringType, c.Issuer, issuerSize);
+        CertGetNameStringA(ctx, CERT_NAME_RDN_TYPE, CERT_NAME_ISSUER_FLAG | CERT_NAME_DISABLE_IE4_UTF8_FLAG, &getNameStringType, c.Issuer, issuerSize);
         LOG_DEBUG("\tcertificates.c: \tIssuer RDN = '%s'.", c.Issuer);
 
         // Intended Purposes
@@ -208,6 +211,19 @@ void clog_certificates(clog_Arena scratch) {
             }
         }
         c.Fingerprint = fingerprintHex;
+
+        // SHA-256 of the public certificate's encoded bytes; no key access.
+        BYTE sha256Hash[32] = {0};
+        DWORD sha256Size = sizeof(sha256Hash);
+        CHAR sha256Hex[65] = "";
+        if (CryptHashCertificate2(L"SHA256", 0, NULL, ctx->pbCertEncoded,
+                                 ctx->cbCertEncoded, sha256Hash, &sha256Size) &&
+            sha256Size == sizeof(sha256Hash)) {
+            for (DWORD i = 0; i < sha256Size; i++) {
+                snprintf(&sha256Hex[i * 2], sizeof(sha256Hex) - i * 2, "%02x", sha256Hash[i]);
+            }
+        }
+        c.FingerprintSHA256 = sha256Hex;
 
         // Serial Number
         CHAR serialHex[128] = "";

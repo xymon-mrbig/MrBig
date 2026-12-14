@@ -39,7 +39,7 @@ EXEFILES=X86/mrbig.exe X64/mrbig64.exe
 BUILD_DATE=$(shell date +%y%m%d%H%M)
 GIT_HASH=$(shell git rev-parse --short HEAD)
 GIT_DIRTY=$(shell git diff --quiet || echo -dirty)
-BRANCH := $(shell echo $${GITHUB_HEAD_REF:-$${GITHUB_REF_NAME:-$$(git rev-parse --abbrev-ref HEAD)}})
+BRANCH := $(shell echo $${GITHUB_HEAD_REF:-$${GITHUB_REF_NAME:-$$(git rev-parse --abbrev-ref HEAD)}} | sed 's/[^[:alnum:]_.-]/-/g')
 
 
 FILEVER_COMMA = $(shell echo $(VERSION) | sed 's/-.*//' | awk -F. '{printf "%s,%s,%s,0", $$1,$$2,$$3}')
