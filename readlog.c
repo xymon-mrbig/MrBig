@@ -35,6 +35,7 @@ struct event *get_event_data(EVT_HANDLE eventHandle) {
     }
 
     result = big_malloc("get_event_data (result)", sizeof(struct event));
+    memset(result, 0, sizeof(struct event));
 
     EVT_VARIANT timestampPending = eventSystemProperties[EvtSystemTimeCreated];
     if (timestampPending.Type != EvtVarTypeNull) {
@@ -104,7 +105,7 @@ struct event *get_event_data(EVT_HANDLE eventHandle) {
 
 CLEANUP:
     EvtClose(contextHandle);
-    if (result->source != NULL && result->message == NULL) result->message = "(No message)";
+    if (result->source != NULL && result->message == NULL) result->message = big_strdup("get_event_data (message)", "(No message)");
     return result;
 }
 
@@ -135,6 +136,7 @@ struct event *read_log(char *log, int maxage, int fast) {
             for (int i = 0; i < numHandles; i++) {
                 struct event *e = get_event_data(hEvents[i]);
                 EvtClose(hEvents[i]);
+                if (e == NULL) continue;
                 e->next = events;
                 events = e;
             }
