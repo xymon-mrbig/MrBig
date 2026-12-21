@@ -5,6 +5,7 @@
 #include <winerror.h>
 #include <winscard.h>
 #include <wuerror.h>
+#include <wctype.h>
 
 #ifdef STANDALONE
 // This is to be able to compile kbs.exe as a standalone exe to test
@@ -148,57 +149,76 @@ int kbs_getDateElementOrder() {
     return -1; // Unknown
 }
 
-void kbs_customParse(char* dest, BSTR localizedDateStr) {
-    // Fallback default value if parsing fails completely
+void kbs_customParse(char *dest, BSTR localizedDateStr) {
+    int values[3], widths[3], year, month, day;
+    const wchar_t *p;
+    wchar_t *end;
+
     snprintf(dest, 11, "1970-01-01");
+    if (!localizedDateStr || !*localizedDateStr) return;
 
-    if (localizedDateStr == NULL || wcslen(localizedDateStr) == 0) {
+    p = localizedDateStr;
+    if (p[0] == L'0' && (p[1] == L'x' || p[1] == L'X')) p += 2;
+    if (wcslen(p) == 16 && wcsspn(p, L"0123456789abcdefABCDEF") == 16) {
+        ULARGE_INTEGER ticks;
+        FILETIME filetime;
+        SYSTEMTIME systemtime;
+        ticks.QuadPart = _wcstoui64(p, NULL, 16);
+        filetime.dwLowDateTime = ticks.LowPart;
+        filetime.dwHighDateTime = ticks.HighPart;
+        if (FileTimeToSystemTime(&filetime, &systemtime) &&
+            systemtime.wYear >= 1971 && systemtime.wYear <= 9999 &&
+            systemtime.wMonth >= 1 && systemtime.wMonth <= 12 &&
+            systemtime.wDay >= 1 && systemtime.wDay <= 31)
+            snprintf(dest, 11, "%04u-%02u-%02u", systemtime.wYear,
+                     systemtime.wMonth, systemtime.wDay);
         return;
     }
 
-    int order = kbs_getDateElementOrder();
-    int v1 = 0, v2 = 0, v3 = 0;
-    
-    // L"%d%*[^0-9]%d%*[^0-9]%d" extracts 3 numbers and safely throws away 
-    // any separators (slashes, dots, dashes, or spaces) automatically.
-    int parsedItems = swscanf(localizedDateStr, L"%d%*[^0-9]%d%*[^0-9]%d", &v1, &v2, &v3);
-    
-    // We must successfully extract exactly 3 distinct numeric segments
-    if (parsedItems != 3) {
-        return; 
+    p = localizedDateStr;
+    while (iswspace(*p)) p++;
+    for (int i = 0; i < 3; i++) {
+        if (*p < L'0' || *p > L'9') return;
+        const wchar_t *start = p;
+        unsigned long value = wcstoul(p, &end, 10);
+        widths[i] = (int)(end - start);
+        if (widths[i] > 4 || value > 9999) return;
+        values[i] = (int)value;
+        p = end;
+        if (i < 2) {
+            if (*p != L'/' && *p != L'-' && *p != L'.' && !iswspace(*p))
+                return;
+            do { p++; } while (*p == L'/' || *p == L'-' || *p == L'.' || iswspace(*p));
+        }
     }
+    if (*p && !iswspace(*p)) return;
 
-    int year = 0, month = 0, day = 0;
-
-    switch(order) {
-        case 0: // MM/DD/YYYY
-            month = v1; day = v2; year = v3;
-            break;
-        case 1: // DD/MM/YYYY
-            day = v1; month = v2; year = v3;
-            break;
-        case 2: // YYYY/MM/DD
-            year = v1; month = v2; day = v3;
-            break;
-        default:
-            return; // Unknown system locale format layout
-    }
-
-    // this means that the month and day are switched
-    if (month > 12 && day <= 12)
-    {
-        int temp = month;
-        month = day;
-        day = temp;
-    }
-    // Quick structural sanity check to protect against corrupted string data
-    if (month < 1 || month > 12 || day < 1 || day > 31 || year < 1971 || year > 9999) {
+    if (widths[0] == 4) {
+        year = values[0]; month = values[1]; day = values[2];
+    } else if (widths[2] == 4) {
+        year = values[2];
+        int order = kbs_getDateElementOrder();
+        if (values[0] > 12 && values[1] <= 12) order = 1;
+        else if (values[1] > 12 && values[0] <= 12) order = 0;
+        if (order == 0) {
+            month = values[0]; day = values[1];
+        } else if (order == 1) {
+            day = values[0]; month = values[1];
+        } else {
+            return;
+        }
+    } else {
         return;
     }
-    
 
-    // Safely write the standardized, region-neutral string to your 11-byte char buffer
-    // Output format: YYYY-MM-DD (e.g., "2026-06-30")
+    if (year < 1971 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31)
+        return;
+    static const int daysInMonth[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int maxDay = daysInMonth[month - 1];
+    if (month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))
+        maxDay++;
+    if (day > maxDay) return;
+
     snprintf(dest, 11, "%04d-%02d-%02d", year, month, day);
 }
 
@@ -349,11 +369,10 @@ void clog_kbs(clog_Arena scratch) {
         status = obj->lpVtbl->Get(obj, L"HotFixID", 0, &value, NULL, NULL);
         HRESULT dateStatus = obj->lpVtbl->Get(obj, L"InstalledOn", 0,
                                               &dateInstalled, NULL, NULL);
-        if ((FAILED(status) || value.vt != VT_BSTR || !value.bstrVal) ||
-            (FAILED(dateStatus) || dateInstalled.vt != VT_BSTR ||
-             !dateInstalled.bstrVal)) {
+        if (FAILED(status) || value.vt != VT_BSTR || !value.bstrVal) {
             LOG_DEBUG("\t\tkbs.c: Could not get HotFixID.");
             VariantClear(&value);
+            VariantClear(&dateInstalled);
             obj->lpVtbl->Release(obj);
             LOG_DEBUG("\t\tkbs.c: Releasing early WMI object.");
             continue;
@@ -365,7 +384,9 @@ void clog_kbs(clog_Arena scratch) {
                   kb);
         if (kb > 0) {
             char dateStr[11];
-            kbs_customParse(dateStr, dateInstalled.bstrVal);
+            kbs_customParse(dateStr,
+                            SUCCEEDED(dateStatus) && dateInstalled.vt == VT_BSTR
+                                ? dateInstalled.bstrVal : NULL);
             kbs_UpsertKB(&kbs, &scratch, kb, dateStr);
         }
 
