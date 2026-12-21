@@ -11,6 +11,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      REQUIRE_MSVCRT: 1
 
     steps:
     - name: Checkout code

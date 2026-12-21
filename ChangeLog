@@ -1,3 +1,9 @@
+2026-12-16 build: msvcrt only
+    Fail the link of
+    mrbig.exe/mrbig64.exe if it imports the UCRT, which is missing on
+    Windows 2008 R2. The check only runs when REQUIRE_MSVCRT=1, which CI
+    sets; local builds are unaffected.
+
 2026-12-10 clientlog SHA-256 certificate fingerprint
     Add Finger Print SHA256 as a 64-character hexadecimal digest of the
     public certificate. Retain the existing SHA-1 Finger Print field and

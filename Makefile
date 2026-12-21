@@ -101,10 +101,16 @@ mrwmi.exe: $(OBJS) wmi.o disphelper.o
 mrbig.exe: $(OBJS) clientlog.o $(VER_RES)
 	@echo "Building mrbig.exe"
 	$(CC) -o mrbig.exe $(OBJS) $(CLIENTLOGOBJS_32)  $(VER_RES) -lws2_32 -lpsapi -lole32 -loleaut32 -luuid -liphlpapi -lcrypt32 -lwevtapi -lpdh -lwtsapi32 -lnetapi32 -lsecur32
+	@if [ "$(REQUIRE_MSVCRT)" = 1 ] && $(OBJDUMP) -p mrbig.exe | grep -qi 'DLL Name: api-ms-win-crt'; then \
+		echo "ERROR: mrbig.exe imports the UCRT (api-ms-win-crt-*), which is missing on Windows 2008 R2. Use an msvcrt-based MinGW toolchain."; \
+		rm -f mrbig.exe; exit 1; fi
 
 mrbig64.exe: $(OBJS) clientlog.o $(VER_RES)
 	@echo "Building mrbig64.exe"
 	$(CC) -o mrbig64.exe $(OBJS) $(CLIENTLOGOBJS_64)  $(VER_RES) -lws2_32 -lpsapi -lole32 -loleaut32 -luuid -liphlpapi -lcrypt32 -lwevtapi -lpdh -lwtsapi32 -lnetapi32 -lsecur32
+	@if [ "$(REQUIRE_MSVCRT)" = 1 ] && $(OBJDUMP) -p mrbig64.exe | grep -qi 'DLL Name: api-ms-win-crt'; then \
+		echo "ERROR: mrbig64.exe imports the UCRT (api-ms-win-crt-*), which is missing on Windows 2008 R2. Use an msvcrt-based MinGW toolchain."; \
+		rm -f mrbig64.exe; exit 1; fi
 
 mrbignt.exe: $(NTOBJS)
 	$(CC) -o mrbignt.exe $(NTOBJS) -lws2_32 -lpsapi
