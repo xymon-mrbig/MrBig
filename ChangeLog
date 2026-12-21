@@ -1,3 +1,5 @@
+2026-12-21 Release MrBig-0.27.0
+
 2026-12-21 clientlog processes CPU columns and CPU time
     The process tables now show CPU%, CPU%/CORE and CPUTIME columns.
     CPU% is per logical processor (100% is one fully busy logical CPU, so it
