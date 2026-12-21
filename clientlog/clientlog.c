@@ -114,7 +114,7 @@ void clientlog(char *mrmachine, void (*mrsend)(char *machine, char *message),
     SECTION("ipconfig", clog_ipconfig, arena);
     SECTION("winroute", clog_winroute, arena);
     SECTION("winports", clog_winports, arena);
-    SECTION("tcp_connections", clog_tcp_connections, arena);
+    SECTION("tcp_connections", clog_tcp_connections, cfgCachePath, arena);
 
     // The CPU sample window must not overlap other collection, or MrBig would
     // measure its own work as high CPU usage. The window is spent idle instead.

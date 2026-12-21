@@ -10,8 +10,51 @@
 // (Windows default is 49152-65535)
 #define TCPCONNECTIONS_DEFAULT_EPHEMERAL_START 49152
 #define TCPCONNECTIONS_DEFAULT_EPHEMERAL_COUNT 16384
-/* Toggle to disable dns lookups if it takes too long */
-#define TCPCONNECTIONS_ENABLE_REVERSE_DNS 1
+// Defaults, overridable in the [tcp_connections] config section:
+//   max_rows <n>          (0 = unlimited)
+//   reverse_dns on|off    (turn off if dns lookups take too long)
+#define TCPCONNECTIONS_DEFAULT_MAX_ROWS 500
+#define TCPCONNECTIONS_DEFAULT_REVERSE_DNS TRUE
+
+typedef struct {
+    DWORD MaxRows;
+    BOOL ReverseDns;
+} tcpconnections_Config;
+
+static BOOL tcpconnections_ConfigLine(const CHAR *path, DWORD lineNo, const CHAR *line,
+                                      void *ctx) {
+    tcpconnections_Config *cfg = ctx;
+    CHAR key[32], value[32], extra[2];
+    unsigned long n;
+
+    if (sscanf(line, "%31s %31s %1s", key, value, extra) != 2)
+        return TRUE;
+    if (_stricmp(key, "max_rows") == 0 && sscanf(value, "%lu", &n) == 1) {
+        cfg->MaxRows = (DWORD)n;
+    } else if (_stricmp(key, "reverse_dns") == 0) {
+        if (_stricmp(value, "on") == 0 || strcmp(value, "1") == 0 ||
+            _stricmp(value, "true") == 0)
+            cfg->ReverseDns = TRUE;
+        else if (_stricmp(value, "off") == 0 || strcmp(value, "0") == 0 ||
+                 _stricmp(value, "false") == 0)
+            cfg->ReverseDns = FALSE;
+    }
+    return TRUE;
+}
+
+static void tcpconnections_LoadConfig(const char *cfgCachePath, tcpconnections_Config *cfg) {
+    CHAR localPath[MAX_PATH];
+
+    cfg->MaxRows = TCPCONNECTIONS_DEFAULT_MAX_ROWS;
+    cfg->ReverseDns = TCPCONNECTIONS_DEFAULT_REVERSE_DNS;
+    if (cfgCachePath != NULL)
+        clog_utils_ReadConfigSection(cfgCachePath, "tcp_connections", tcpconnections_ConfigLine,
+                                     cfg);
+    if (clog_utils_BuildLocalConfigPath(localPath, sizeof(localPath)))
+        clog_utils_ReadConfigSection(localPath, "tcp_connections", tcpconnections_ConfigLine, cfg);
+}
+
+
 
 typedef enum {
     tcpconnections_DirectionIncoming = 1,
@@ -463,25 +506,27 @@ static void tcpconnections_GetEphemeralPortRange(DWORD *startPort, DWORD *portCo
 
 // Resolve the remote host's FQDN using reverse DNS lookup, with a fallback to
 // the IP if it fails or is disabled.
-static void tcpconnections_ResolveRemoteHostFqdn(const CHAR *remoteIp, CHAR *out, size_t outSize) {
+static void tcpconnections_ResolveRemoteHostFqdn(BOOL reverseDns, const CHAR *remoteIp, CHAR *out,
+                                                 size_t outSize) {
     if (outSize == 0)
         return;
 
-#if TCPCONNECTIONS_ENABLE_REVERSE_DNS
     unsigned long addr = inet_addr(remoteIp);
-    if (addr != INADDR_NONE) {
+    if (reverseDns && addr != INADDR_NONE) {
         struct hostent *host = gethostbyaddr((const char *)&addr, sizeof(addr), AF_INET);
         if (host != NULL && host->h_name != NULL && host->h_name[0] != '\0') {
             snprintf(out, outSize, "%s", host->h_name);
             return;
         }
     }
-#endif
 
     snprintf(out, outSize, "%s", remoteIp);
 }
 
-void clog_tcp_connections(clog_Arena scratch) {
+void clog_tcp_connections(const char *cfgCachePath, clog_Arena scratch) {
+    tcpconnections_Config cfg;
+    tcpconnections_LoadConfig(cfgCachePath, &cfg);
+
     // Capture run timestamp and constants used by the direction heuristic.
     SYSTEMTIME t;
     GetLocalTime(&t);
@@ -687,7 +732,7 @@ void clog_tcp_connections(clog_Arena scratch) {
             }
         }
         if (!cacheHit) {
-            tcpconnections_ResolveRemoteHostFqdn(e->RemoteAddress, e->RemoteFqdn,
+            tcpconnections_ResolveRemoteHostFqdn(cfg.ReverseDns, e->RemoteAddress, e->RemoteFqdn,
                                                  sizeof(e->RemoteFqdn));
             if (remoteHostCacheCount < lengthof(remoteHostCache)) {
                 snprintf(remoteHostCache[remoteHostCacheCount].Ip,
@@ -698,6 +743,10 @@ void clog_tcp_connections(clog_Arena scratch) {
             }
         }
     }
+    DWORD shownRows = groupCount;
+    if (cfg.MaxRows > 0 && shownRows > cfg.MaxRows)
+        shownRows = cfg.MaxRows;
+
     CHAR hostName[MAX_COMPUTERNAME_LENGTH + 1] = {0};
     DWORD hostNameLen = lengthof(hostName);
     if (!GetComputerName(hostName, &hostNameLen)) {
@@ -721,7 +770,10 @@ void clog_tcp_connections(clog_Arena scratch) {
     clog_ArenaAppend(&scratch, "\nUnknown Direction: %lu", unknownCount);
     clog_ArenaAppend(&scratch, "\nFqdn: %s", fqdn);
     clog_ArenaAppend(&scratch, "\nNote: connection listings are deduplicated (showing %lu of %lu)",
-                     groupCount, estabCount);
+                     shownRows, estabCount);
+    if (shownRows < groupCount)
+        clog_ArenaAppend(&scratch, "\nNote: rows capped at %lu (%lu omitted)", shownRows,
+                         groupCount - shownRows);
     clog_ArenaAppend(&scratch, "\n%-10s\t%-8s\t%-18s", "Port", "Count", "Service");
     DWORD topPorts = min(portSummaryCount, 10u);
     for (DWORD i = 0; i < topPorts; i++) {
@@ -731,10 +783,10 @@ void clog_tcp_connections(clog_Arena scratch) {
 
     clog_ArenaAppend(&scratch, "\n\n[tcp_connections]");
     clog_ArenaAppend(&scratch,
-                     "\n%-15s  %-10s  %-8s  %-31s  %-40s  %-17s  %-12s  %-40s  %-17s  %-16s",
-                     "host_name", "direction", "pid", "process_name", "source_fqdn", "source_ip",
+                     "\n%-10s  %-8s  %-31s  %-40s  %-17s  %-12s  %-40s  %-17s  %-16s",
+                     "direction", "pid", "process_name", "source_fqdn", "source_ip",
                      "source_port", "target_fqdn", "target_ip", "target_port");
-    for (DWORD i = 0; i < groupCount; i++) {
+    for (DWORD i = 0; i < shownRows; i++) {
         const tcpconnections_Established *e = &established[i];
         const CHAR *sourceFqdn = fqdn;
         const CHAR *sourceIp = e->LocalAddress;
@@ -753,9 +805,9 @@ void clog_tcp_connections(clog_Arena scratch) {
         }
 
         clog_ArenaAppend(&scratch,
-                         "\n%-15.15s  %-10.10s  %-8lu  %-31.31s  %-40.120s  "
+                         "\n%-10.10s  %-8lu  %-31.31s  %-40.120s  "
                          "%-17.17s  %-12lu  %-40.120s  %-17.17s  %-16lu",
-                         hostName, tcpconnections_DirectionLabel(e->Direction), e->Pid,
+                         tcpconnections_DirectionLabel(e->Direction), e->Pid,
                          e->ProcessName, sourceFqdn, sourceIp, sourcePort, targetFqdn, targetIp,
                          targetPort);
     }
@@ -771,7 +823,7 @@ void clog_tcp_connections(clog_Arena scratch) {
 #ifdef STANDALONE
 int main(void) {
     clog_ArenaState *st = clog_ArenaMake(0x100000);
-    clog_tcp_connections(st->Memory);
+    clog_tcp_connections(NULL, st->Memory);
     printf("%s", st->Start);
     clog_ArenaFreeAll(st);
     return 0;

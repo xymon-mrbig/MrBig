@@ -171,3 +171,10 @@ MrBig
 # HKLM\SOFTWARE\Axians\ComputerProperties\Customer
 # HKLM\SOFTWARE\Axians\ComputerProperties\CI
 # HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Domain
+
+[clientlog:tcp_connections]
+
+# Cap on the number of rows in the tcp_connections output (default 500, 0 = unlimited)
+#max_rows 500
+# Reverse DNS lookup of remote hosts, on or off (default on)
+#reverse_dns on
