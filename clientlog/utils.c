@@ -240,12 +240,18 @@ DWORD clog_utils_RunCmdSynchronouslyToBuffer(CHAR *cmdline, CHAR *buffer, size_t
     return status;
 }
 
+DWORD clog_utils_RunCmdSynchronously(CHAR *cmdline, clog_Arena scratch) {
+    return clog_utils_RunCmdSynchronouslyWithTimeout(cmdline, scratch, PROCESS_TIMOUT_LIMIT_MS);
+}
+
 /** Run a shell command. Callers should call clog_PopDeferAll(&scratch) after this function has been used.
  * @param cmdline the command to run, including flags
  * @param scratch a clientlog arena to which the output will be appended
- * @return If the command finished sucessfully, TRUE, otherwise FALSE. A command with an errored status code is not considered a failure.
+ * @param timeoutMs maximum runtime in milliseconds
+ * @return ERROR_SUCCESS if the process completed, otherwise a Windows error code.
+ * A nonzero process exit code is not considered a failure.
  */
-DWORD clog_utils_RunCmdSynchronously(CHAR *cmdline, clog_Arena scratch) {
+DWORD clog_utils_RunCmdSynchronouslyWithTimeout(CHAR *cmdline, clog_Arena scratch, DWORD timeoutMs) {
     HANDLE hPipeOutputRead = NULL;
     HANDLE hPipeOutputWrite = NULL;
     DWORD status = 0;
@@ -339,8 +345,8 @@ DWORD clog_utils_RunCmdSynchronously(CHAR *cmdline, clog_Arena scratch) {
             CloseHandle(procInfo.hThread);
             CloseHandle(hPipeOutputRead);
             return status;
-        } else if (GetTickCount() - startTick >= PROCESS_TIMOUT_LIMIT_MS) {
-            clog_ArenaAppend(&scratch, "(Failed to run command, process took more than %dms to run. Error code 5.%lu.)", PROCESS_TIMOUT_LIMIT_MS, (DWORD)WAIT_TIMEOUT);
+        } else if (GetTickCount() - startTick >= timeoutMs) {
+            clog_ArenaAppend(&scratch, "(Failed to run command, process took more than %lums to run. Error code 5.%lu.)", (unsigned long)timeoutMs, (DWORD)WAIT_TIMEOUT);
             TerminateProcess(procInfo.hProcess, 1);
             CloseHandle(procInfo.hProcess);
             CloseHandle(procInfo.hThread);

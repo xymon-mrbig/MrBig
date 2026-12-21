@@ -6,6 +6,10 @@
     100%. CPUTIME is the total user+kernel CPU time used by the process
     (h:mm:ss), also resolved for protected/system processes; "-" if unknown.
 
+2026-12-16 clientlog dotnet & windows_features
+    Add new clientlog sections dotnet and windows_features to report installed
+    .NET versions and Windows features.
+
 2026-12-16 build: msvcrt only
     Fail the link of
     mrbig.exe/mrbig64.exe if it imports the UCRT, which is missing on

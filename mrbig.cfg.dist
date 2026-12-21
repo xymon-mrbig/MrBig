@@ -178,3 +178,18 @@ MrBig
 #max_rows 500
 # Reverse DNS lookup of remote hosts, on or off (default on)
 #reverse_dns on
+
+[clientlog:windows_features]
+
+# By default, Available Windows Server features are excluded.
+# Uncomment to include Available features alongside the default or selected filters:
+#include available
+# Uncomment filters to include matching features; multiple filters are combined.
+# "available" matches the Available state. On older servers without InstallState,
+# it includes features reported as not installed.
+# "not installed" includes Available, Removed, and other non-installed states.
+# "not" inverts either filter.
+#filter available
+#filter installed
+#filter not installed
+#filter not available

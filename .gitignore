@@ -17,6 +17,8 @@
 .vscode
 
 compile_commands.json
+windows_features_script.h
+iis_modules_script.h
 
 # logfile
 mrlog.log

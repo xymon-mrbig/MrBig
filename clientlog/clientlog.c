@@ -56,11 +56,31 @@ char **clog_get_start_argv(void) {
     return clog_start_argv;
 }
 
+static void clog_arena_usage(clog_Arena arena) {
+    clog_ArenaState *state = (clog_ArenaState *)arena.State;
+    size_t capacity = (size_t)(state->End - state->Start);
+    size_t report = (size_t)(state->CurrentStart - state->Start);
+    size_t scratch = (size_t)(state->End - arena.End);
+    size_t used = report + scratch;
+    size_t peak = state->PeakUsed;
+    unsigned long usedPercent = capacity ? (unsigned long)((ULONGLONG)used * 10000 / capacity) : 0;
+    unsigned long peakPercent = capacity ? (unsigned long)((ULONGLONG)peak * 10000 / capacity) : 0;
+
+    clog_ArenaAppend(&arena, "[arena]\n");
+    clog_ArenaAppend(&arena, "capacity %lu bytes\n", (unsigned long)capacity);
+    clog_ArenaAppend(&arena, "report_before_section %lu bytes\n", (unsigned long)report);
+    clog_ArenaAppend(&arena, "scratch_before_section %lu bytes\n", (unsigned long)scratch);
+    clog_ArenaAppend(&arena, "used_before_section %lu bytes (%lu.%02lu%%)\n",
+                     (unsigned long)used, usedPercent / 100, usedPercent % 100);
+    clog_ArenaAppend(&arena, "peak_before_section %lu bytes (%lu.%02lu%%)\n",
+                     (unsigned long)peak, peakPercent / 100, peakPercent % 100);
+}
+
 void clientlog(char *mrmachine, void (*mrsend)(char *machine, char *message),
                void (*mrlog)(char *fmt, ...), const char *cfgCachePath) {
     clog_mrlog = mrlog;
     LOG_DEBUG("Clientlog start");
-    clog_ArenaState *arenaState = clog_ArenaMake(0x100000); // 1 MB
+    clog_ArenaState *arenaState = clog_ArenaMake(0x200000); // 2 MiB
     clog_Arena arena = arenaState->Memory;
 
     LOG_DEBUG("Clientlog setup");
@@ -129,6 +149,8 @@ void clientlog(char *mrmachine, void (*mrsend)(char *machine, char *message),
     SECTION("runningservices", clog_runningservices, arena);
     SECTION("eventlog", clog_eventlog, 5, arena);
     SECTION("applications", clog_applications, arena);
+    SECTION("dotnet", clog_dotnet, arena);
+    SECTION("windows_features", clog_windows_features, cfgCachePath, arena);
     SECTION("kbs", clog_kbs, arena);
     SECTION("certificates", clog_certificates, arena);
     SECTION("registry", clog_registry, cfgCachePath, arena);
@@ -136,6 +158,7 @@ void clientlog(char *mrmachine, void (*mrsend)(char *machine, char *message),
     SECTION("looptimes", clog_looptimes, arena);
     SECTION("clientversion", clog_clientversion, arena);
     SECTION("clock", clog_clock, arena);
+    SECTION("arena", clog_arena_usage, arena);
 #undef SECTION
 
     LOG_DEBUG("Clientlog mrsend\n");

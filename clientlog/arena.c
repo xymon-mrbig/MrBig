@@ -8,6 +8,14 @@
 // Conceptually: clog_Arena.Start -> ['o','u','t','p','u','t',...
 //               clog_Arena.End   ->  ...,32,'c','h', 4,'r',0]
 
+static void clog_ArenaRecordPeak(clog_Arena *a) {
+    clog_ArenaState *state = (clog_ArenaState *)a->State;
+    size_t used = (size_t)(state->CurrentStart - state->Start) +
+                  (size_t)(state->End - a->End);
+    if (used > state->PeakUsed)
+        state->PeakUsed = used;
+}
+
 // Prefer the macro 'clog_ArenaAlloc' from arena.h instead of 'clog__ArenaAllocate'
 void *clog__ArenaAllocate(clog_Arena *a, size_t size, size_t align, size_t count) {
     BYTE *aStart = ((clog_ArenaState *)a->State)->CurrentStart;
@@ -25,6 +33,7 @@ void *clog__ArenaAllocate(clog_Arena *a, size_t size, size_t align, size_t count
     }
 
     a->End = actualEnd;
+    clog_ArenaRecordPeak(a);
     return memset(actualEnd, 0, count * size);
 }
 
@@ -40,6 +49,7 @@ void clog_ArenaAppend(clog_Arena *a, const char *format, ...) {
     }
 
     ((clog_ArenaState *)a->State)->CurrentStart += written;
+    clog_ArenaRecordPeak(a);
 }
 
 clog_ArenaState *clog_ArenaMake(size_t capacity) {

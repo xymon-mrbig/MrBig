@@ -40,6 +40,7 @@ typedef struct {
     DWORD NumHandles;
     BYTE *Start, *End;
     BYTE *CurrentStart;
+    size_t PeakUsed;
 } clog_ArenaState;
 
 #define clog_DeferError(arena, err) \

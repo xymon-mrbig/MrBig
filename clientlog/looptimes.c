@@ -29,7 +29,7 @@ void clog_looptime_record(const char *name, DWORD ms) {
 
 /* These run after looptimes (or after clientlog), so show a placeholder until
    first measured. */
-static const char *pending[] = {"clog_looptimes", "clog_clientversion", "clog_clock",
+static const char *pending[] = {"clog_looptimes", "clog_clientversion", "clog_clock", "clog_arena_usage",
                                 "cpu", "disk", "memory", "msgs", "ntp_skew",
                                 "procs", "svcs", "wmi", "ext_tests"};
 
