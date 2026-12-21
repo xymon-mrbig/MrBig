@@ -27,6 +27,9 @@ typedef struct {
     DWORD PPID;
     CHAR *User;
     DOUBLE CPU;
+    DOUBLE CPUPct;
+    ULONGLONG CPUTimeSecs;
+    BOOL HasCPUTime;
     LONGLONG Memory;
     DWORD NumServices;
     CHAR **Services;
@@ -157,6 +160,97 @@ static DWORD processes_LookupPPID(DWORD pid, const processes_PidPair *pairs, DWO
     return 0;
 }
 
+/* Leading part of SYSTEM_PROCESS_INFORMATION (undocumented, stable). */
+typedef struct {
+    ULONG NextEntryOffset;
+    ULONG NumberOfThreads;
+    LONGLONG WorkingSetPrivateSize;
+    ULONG HardFaultCount;
+    ULONG NumberOfThreadsHighWatermark;
+    ULONGLONG CycleTime;
+    LONGLONG CreateTime;
+    LONGLONG UserTime;
+    LONGLONG KernelTime;
+    USHORT ImageNameLength;
+    USHORT ImageNameMaxLength;
+    PWSTR ImageNameBuffer;
+    LONG BasePriority;
+    HANDLE UniqueProcessId;
+} processes_NtProcInfo;
+
+typedef LONG(NTAPI *processes_NtQuerySysInfoFn)(ULONG, PVOID, ULONG, PULONG);
+
+static BYTE *processes_ntSnapshot = NULL;
+static BOOL processes_ntSnapshotTried = FALSE;
+
+static void processes_NtSnapshotFree(void) {
+    free(processes_ntSnapshot);
+    processes_ntSnapshot = NULL;
+    processes_ntSnapshotTried = FALSE;
+}
+
+/* Fallback for processes OpenProcess refuses (protected/system). */
+static BOOL processes_NtCPUTimeSecs(DWORD pid, ULONGLONG *secs) {
+    if (!processes_ntSnapshotTried) {
+        processes_ntSnapshotTried = TRUE;
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        processes_NtQuerySysInfoFn fn =
+            nt ? (processes_NtQuerySysInfoFn)(void *)GetProcAddress(nt, "NtQuerySystemInformation") : NULL;
+        if (fn == NULL)
+            return FALSE;
+        ULONG size = 1 << 20;
+        for (int tries = 0; tries < 6; tries++) {
+            BYTE *buf = malloc(size);
+            if (buf == NULL)
+                return FALSE;
+            ULONG needed = 0;
+            LONG st = fn(5 /* SystemProcessInformation */, buf, size, &needed);
+            if (st >= 0) {
+                processes_ntSnapshot = buf;
+                break;
+            }
+            free(buf);
+            if (st != (LONG)0xC0000004) /* STATUS_INFO_LENGTH_MISMATCH */
+                return FALSE;
+            size = needed + (64 << 10);
+        }
+    }
+    if (processes_ntSnapshot == NULL)
+        return FALSE;
+
+    BYTE *p = processes_ntSnapshot;
+    for (;;) {
+        processes_NtProcInfo *pi = (processes_NtProcInfo *)p;
+        if ((DWORD)(ULONG_PTR)pi->UniqueProcessId == pid) {
+            *secs = (ULONGLONG)(pi->UserTime + pi->KernelTime) / 10000000ULL;
+            return TRUE;
+        }
+        if (pi->NextEntryOffset == 0)
+            return FALSE;
+        p += pi->NextEntryOffset;
+    }
+}
+
+static BOOL processes_GetCPUTimeSecs(DWORD pid, ULONGLONG *secs) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h == NULL)
+        return processes_NtCPUTimeSecs(pid, secs);
+
+    FILETIME creation, exitTime, kernel, user;
+    BOOL ok = GetProcessTimes(h, &creation, &exitTime, &kernel, &user);
+    CloseHandle(h);
+    if (!ok)
+        return processes_NtCPUTimeSecs(pid, secs);
+
+    ULARGE_INTEGER k, u;
+    k.LowPart = kernel.dwLowDateTime;
+    k.HighPart = kernel.dwHighDateTime;
+    u.LowPart = user.dwLowDateTime;
+    u.HighPart = user.dwHighDateTime;
+    *secs = (k.QuadPart + u.QuadPart) / 10000000ULL; /* 100 ns units */
+    return TRUE;
+}
+
 processes_Handle clog_processes_StartQuery(clog_Arena *a) {
     HANDLE eventRes = NULL;
     PDH_HQUERY queryRes = NULL;
@@ -264,6 +358,10 @@ processes_Table processes_AwaitSummarizeQuery(processes_State *state, clog_Arena
         result.NumRows = numItems;
         processes_TableRow *rows = clog_ArenaAlloc(a, processes_TableRow, numItems);
 
+        DWORD logicalCPUs = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        if (logicalCPUs == 0)
+            logicalCPUs = 1;
+
         DWORD pidMapCount = 0;
         processes_PidPair *pidMap = processes_BuildPidMap(&pidMapCount, a);
 
@@ -280,12 +378,23 @@ processes_Table processes_AwaitSummarizeQuery(processes_State *state, clog_Arena
 
             clog_PopDeferAll(a);
 
+            DOUBLE cpu = ((PDH_FMT_COUNTERVALUE_ITEM *)processorTimes)[i].FmtValue.doubleValue;
+            DOUBLE cpuPct = cpu / logicalCPUs;
+            if (cpuPct > 100.0)
+                cpuPct = 100.0;
+
+            ULONGLONG cpuTimeSecs = 0;
+            BOOL hasCPUTime = processes_GetCPUTimeSecs((DWORD)processID, &cpuTimeSecs);
+
             rows[i] = (processes_TableRow){
                 .Process = heapProcessName,
                 .PID = processID,
                 .PPID = ppid,
                 .User = user,
-                .CPU = ((PDH_FMT_COUNTERVALUE_ITEM *)processorTimes)[i].FmtValue.doubleValue,
+                .CPU = cpu,
+                .CPUPct = cpuPct,
+                .CPUTimeSecs = cpuTimeSecs,
+                .HasCPUTime = hasCPUTime,
                 .Memory = ((PDH_FMT_COUNTERVALUE_ITEM *)workingSets)[i].FmtValue.largeValue,
                 .NumServices = 0,
                 .Services = NULL,
@@ -294,6 +403,7 @@ processes_Table processes_AwaitSummarizeQuery(processes_State *state, clog_Arena
         result.Rows = rows;
     }
 
+    processes_NtSnapshotFree();
     PdhCloseQuery(state->Query);
     return result;
 }
@@ -364,8 +474,8 @@ static void processes_AttachServicesToRows(processes_Table *table, const char *s
 }
 
 void processes_AppendTable(processes_Table t, DWORD maxNumRows, clog_Arena *a) {
-    clog_ArenaAppend(a, "\n%-31s\t%6s\t%6s\t%-31s\t%7s\t%12s\t%-31s\n",
-                     "PROCESS", "PID", "PPID", "USER", "CPU", "MEMORY", "SERVICES");
+    clog_ArenaAppend(a, "\n%-31s\t%6s\t%6s\t%-31s\t%8s\t%8s\t%10s\t%12s\t%-31s\n",
+                     "PROCESS", "PID", "PPID", "USER", "CPU%", "CPU%/CORE", "CPUTIME", "MEMORY", "SERVICES");
 
     if (t.ErrorCode != ERROR_SUCCESS) {
         clog_ArenaAppend(a, "(Unable to query processes, error code %#0x.)", t.ErrorCode);
@@ -399,12 +509,21 @@ void processes_AppendTable(processes_Table t, DWORD maxNumRows, clog_Arena *a) {
             }
         }
 
-        clog_ArenaAppend(a, "%-31s\t%6ld\t%6lu\t%-31s\t%5.1lf %%\t%12s\t%-31s\n",
+        CHAR cpuTimeBuf[24] = "-";
+        if (t.Rows[i].HasCPUTime) {
+            ULONGLONG s = t.Rows[i].CPUTimeSecs;
+            snprintf(cpuTimeBuf, sizeof(cpuTimeBuf), "%llu:%02u:%02u",
+                     s / 3600, (unsigned)(s / 60 % 60), (unsigned)(s % 60));
+        }
+
+        clog_ArenaAppend(a, "%-31s\t%6ld\t%6lu\t%-31s\t%6.1lf %%\t%6.1lf %%\t%10s\t%12s\t%-31s\n",
                          t.Rows[i].Process,
                          t.Rows[i].PID,
                          (unsigned long)t.Rows[i].PPID,
                          t.Rows[i].User,
                          t.Rows[i].CPU,
+                         t.Rows[i].CPUPct,
+                         cpuTimeBuf,
                          memoryBuf,
                          servicesText[0] != '\0' ? servicesText : "-");
     }
