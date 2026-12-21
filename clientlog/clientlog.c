@@ -3,44 +3,137 @@
 static int clog_start_argc = 0;
 static char **clog_start_argv = NULL;
 
-#define RUN(f, args...)                                            \
-    do {                                                           \
-        if (clog_mrlog) clog_mrlog("\nClientlog running " #f "(" #args ")"); \
-        DWORD clog_t0_ = GetTickCount();                           \
-        f(args);                                                   \
-        clog_looptime_record(#f, GetTickCount() - clog_t0_);       \
-    } while (0)
-
 void (*clog_mrlog)(char *fmt, ...) = NULL;
 
 static const char *clog_cfgCachePath = NULL;
 
-// A bare "disable" line under [clientlog:<section>] (or [<section>]) turns the section off.
-static BOOL clog_DisableLine(const CHAR *path, DWORD lineNo, const CHAR *line,
+typedef struct {
+    BOOL Disabled;
+    DWORD TimeoutMs; // CLOG_TIMEOUT_UNSET unless a "timeout <seconds>" line was found
+} clog_SectionConfig;
+
+// A bare "disable" line under [clientlog:<section>] turns the section off.
+// "timeout <seconds>" sets how long the section may run (0 = no limit).
+static BOOL clog_SectionLine(const CHAR *path, DWORD lineNo, const CHAR *line,
                              void *ctx) {
+    clog_SectionConfig *cfg = (clog_SectionConfig *)ctx;
     CHAR command[16], extra[2];
+    unsigned long seconds;
 
     if (sscanf(line, "%15s %1s", command, extra) == 1 &&
         _stricmp(command, "disable") == 0) {
         LOG_DEBUG("\tclientlog.c: Section disabled by %s:%lu.", path, lineNo);
-        *(BOOL *)ctx = TRUE;
+        cfg->Disabled = TRUE;
+    } else if (sscanf(line, "%15s %lu %1s", command, &seconds, extra) == 2 &&
+               _stricmp(command, "timeout") == 0) {
+        LOG_DEBUG("\tclientlog.c: Section timeout %lus set by %s:%lu.", seconds, path, lineNo);
+        cfg->TimeoutMs = seconds > MAXDWORD / 1000 ? 0 : (DWORD)seconds * 1000;
     }
     return TRUE;
 }
 
-static int clog_section_enabled(const char *name) {
+static clog_SectionConfig clog_read_section_config(const char *name) {
     CHAR localPath[MAX_PATH];
-    BOOL disabled = FALSE;
+    clog_SectionConfig cfg = {FALSE, CLOG_TIMEOUT_UNSET};
 
     if (clog_cfgCachePath)
-        clog_utils_ReadConfigSection(clog_cfgCachePath, name, clog_DisableLine,
-                                     &disabled);
+        clog_utils_ReadConfigSection(clog_cfgCachePath, name, clog_SectionLine, &cfg);
     if (clog_utils_BuildLocalConfigPath(localPath, sizeof(localPath)))
-        clog_utils_ReadConfigSection(localPath, name, clog_DisableLine,
-                                     &disabled);
-    if (disabled)
+        clog_utils_ReadConfigSection(localPath, name, clog_SectionLine, &cfg);
+    if (cfg.Disabled)
         LOG_DEBUG("Clientlog section %s disabled", name);
-    return !disabled;
+    return cfg;
+}
+
+static DWORD clog_section_timeout_ms(const clog_SectionConfig *cfg, const char *name) {
+    DWORD ms = cfg->TimeoutMs;
+
+    if (ms == CLOG_TIMEOUT_UNSET && clog_timeout_lookup)
+        ms = clog_timeout_lookup("clientlog"); // [clientlog] / top-level default
+    if (ms == CLOG_TIMEOUT_UNSET)
+        ms = CLOG_DEFAULT_TIMEOUT_S * 1000;
+    return ms;
+}
+
+typedef struct {
+    clog_ArenaState *Private; // scratch arena owned by the worker; leaked if the worker is abandoned
+    clog_TaskFn Fn;
+    volatile int Overflowed;
+} clog_SectionRun;
+
+// Runs on the worker thread. A full arena longjmps, so the jump target must live on this thread.
+static void clog_section_trampoline(void *p) {
+    clog_SectionRun *run = (clog_SectionRun *)p;
+
+    if (setjmp(run->Private->MemoryErrorHandler)) {
+        run->Overflowed = 1;
+        return;
+    }
+    run->Fn(&run->Private->Memory);
+}
+
+// Runs a section so that a hang, crash or buffer overflow in it only costs that section.
+// The section writes to a private arena: a hung worker is abandoned, not killed, so it
+// must never touch memory the caller goes on to use. Output is copied over on success.
+static void clog_run_section(const char *name, const char *loopName, DWORD timeoutMs,
+                             clog_TaskFn fn, clog_Arena *arena) {
+    clog_ArenaState *state = (clog_ArenaState *)arena->State;
+    clog_SectionRun *run = calloc(1, sizeof(*run));
+    DWORD detail = 0;
+    DWORD t0 = GetTickCount();
+    int result = CLOG_TASK_STARTFAIL;
+
+    if (clog_mrlog) clog_mrlog("\nClientlog running %s", name);
+
+    if (run != NULL) {
+        run->Private = clog_ArenaMake((size_t)(arena->End - state->CurrentStart));
+        run->Fn = fn;
+        if (run->Private->Start != NULL)
+            result = clog_RunWithTimeout(name, timeoutMs, clog_section_trampoline, run, &detail);
+        else
+            detail = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        detail = ERROR_NOT_ENOUGH_MEMORY;
+    }
+
+    clog_looptime_record(loopName, GetTickCount() - t0);
+
+    if (result != CLOG_TASK_TIMEOUT && run != NULL) {
+        // The worker is finished, so its arena can be read and released.
+        clog_ArenaState *priv = run->Private;
+        size_t len = (size_t)(priv->CurrentStart - priv->Start);
+        int ok = result == CLOG_TASK_OK && !run->Overflowed;
+
+        if (ok) {
+            memcpy(state->CurrentStart, priv->Start, len);
+            state->CurrentStart += len;
+        } else {
+            result = result == CLOG_TASK_OK ? -1 : result;
+        }
+        clog_PopDeferAll(&priv->Memory);
+        clog_ArenaFreeAll(priv);
+        free(run);
+        if (ok)
+            return;
+    }
+
+    if (clog_errlog) clog_errlog("clientlog section %s failed (result %d)", name, result);
+    clog_ArenaAppend(arena, "[%s]\n", name);
+    switch (result) {
+    case CLOG_TASK_TIMEOUT:
+        clog_ArenaAppend(arena, "(Section timed out after %lu s and was skipped)", (unsigned long)(detail / 1000));
+        break;
+    case CLOG_TASK_CRASHED:
+        clog_ArenaAppend(arena, "(Section crashed, exception code 0x%08lX, and was skipped)\n%s", (unsigned long)detail, clog_LastCrashInfo);
+        break;
+    case CLOG_TASK_STARTFAIL:
+        clog_ArenaAppend(arena, "(Section could not be started, error %lu)", (unsigned long)detail);
+        break;
+    default:
+        clog_ArenaAppend(arena, "(Section output did not fit in the report buffer and was skipped)");
+        break;
+    }
+    clog_ArenaAppend(arena, "\n");
 }
 
 void clog_set_start_args(int argc, char **argv) {
@@ -75,6 +168,54 @@ static void clog_arena_usage(clog_Arena arena) {
     clog_ArenaAppend(&arena, "peak_before_section %lu bytes (%lu.%02lu%%)\n",
                      (unsigned long)peak, peakPercent / 100, peakPercent % 100);
 }
+
+
+static void clog_processes_Run(clog_Arena *arena) {
+    processes_Handle hProcesses = clog_processes_StartQuery(arena);
+    clog_processes_EndAppendQuery(hProcesses, arena);
+}
+
+// One entry per section, in report order: X(name, loop-time name, call).
+// The call sees `arena` (by value, as the section functions take it) and `parena`
+// (the real arena, for sections whose query state is allocated from it).
+#define CLOG_SECTIONS(X) \
+    X(date, "clog_date", clog_date(arena)) \
+    X(startargs, "clog_startargs", clog_startargs(arena)) \
+    X(osversion, "clog_osversion", clog_osversion(arena)) \
+    X(winuptime, "clog_winuptime", clog_winuptime(arena)) \
+    X(bios, "clog_bios", clog_bios(arena)) \
+    X(domain, "clog_domain", clog_domain(arena)) \
+    X(who, "clog_who", clog_who(10, arena)) \
+    X(cpuinfo, "clog_cpuinfo", clog_cpuinfo(arena)) \
+    X(diskinfo, "clog_diskinfo", clog_diskinfo(arena)) \
+    X(winmemory, "clog_winmemory", clog_winmemory(arena)) \
+    X(ipconfig, "clog_ipconfig", clog_ipconfig(arena)) \
+    X(winroute, "clog_winroute", clog_winroute(arena)) \
+    X(winports, "clog_winports", clog_winports(arena)) \
+    X(tcp_connections, "clog_tcp_connections", clog_tcp_connections(clog_cfgCachePath, arena)) \
+    X(processes, "clog_processes", clog_processes_Run(parena)) \
+    X(runningservices, "clog_runningservices", clog_runningservices(arena)) \
+    X(eventlog, "clog_eventlog", clog_eventlog(5, arena)) \
+    X(applications, "clog_applications", clog_applications(arena)) \
+    X(dotnet, "clog_dotnet", clog_dotnet(arena)) \
+    X(windows_features, "clog_windows_features", clog_windows_features(clog_cfgCachePath, arena)) \
+    X(kbs, "clog_kbs", clog_kbs(arena)) \
+    X(certificates, "clog_certificates", clog_certificates(arena)) \
+    X(registry, "clog_registry", clog_registry(clog_cfgCachePath, arena)) \
+    X(reboots, "clog_reboots", clog_reboots(5, arena)) \
+    X(looptimes, "clog_looptimes", clog_looptimes(arena)) \
+    X(clientversion, "clog_clientversion", clog_clientversion(arena)) \
+    X(clock, "clog_clock", clog_clock(arena))
+
+#define CLOG_DEFINE_THUNK(name, loop, call)  \
+    static void clog_thunk_##name(void *p) {   \
+        clog_Arena *parena = (clog_Arena *)p;  \
+        clog_Arena arena = *parena;            \
+        (void)arena;                           \
+        call;                                  \
+    }
+CLOG_SECTIONS(CLOG_DEFINE_THUNK)
+#undef CLOG_DEFINE_THUNK
 
 void clientlog(char *mrmachine, void (*mrsend)(char *machine, char *message),
                void (*mrlog)(char *fmt, ...), const char *cfgCachePath) {
@@ -113,53 +254,27 @@ void clientlog(char *mrmachine, void (*mrsend)(char *machine, char *message),
     // Sections are separated by a single newline, written before each section
     // except the first, so that disabled sections leave no stray blank lines.
     int first = 1;
-#define SECTION(name, f, args...)                      \
-    do {                                               \
-        if (!clog_section_enabled(name)) break;        \
-        if (!first) clog_ArenaAppend(&arena, "\n");    \
-        first = 0;                                     \
-        RUN(f, args);                                  \
-    } while (0)
-
-    SECTION("date", clog_date, arena);
-    SECTION("startargs", clog_startargs, arena);
-    SECTION("osversion", clog_osversion, arena);
-    SECTION("winuptime", clog_winuptime, arena);
-    SECTION("bios", clog_bios, arena);
-    SECTION("domain", clog_domain, arena);
-    SECTION("who", clog_who, 10, arena);
-    SECTION("cpuinfo", clog_cpuinfo, arena);
-    SECTION("diskinfo", clog_diskinfo, arena);
-    SECTION("winmemory", clog_winmemory, arena);
-    SECTION("ipconfig", clog_ipconfig, arena);
-    SECTION("winroute", clog_winroute, arena);
-    SECTION("winports", clog_winports, arena);
-    SECTION("tcp_connections", clog_tcp_connections, cfgCachePath, arena);
+#define CLOG_RUN_SECTION(name, loop, call)                                          \
+    do {                                                                            \
+        clog_SectionConfig cfg_ = clog_read_section_config(#name);                  \
+        if (cfg_.Disabled) break;                                                   \
+        if (!first) clog_ArenaAppend(&arena, "\n");                                 \
+        first = 0;                                                                  \
+        clog_run_section(#name, loop, clog_section_timeout_ms(&cfg_, #name),        \
+                         clog_thunk_##name, &arena);                                \
+    } while (0);
 
     // The CPU sample window must not overlap other collection, or MrBig would
-    // measure its own work as high CPU usage. The window is spent idle instead.
-    if (clog_section_enabled("processes")) {
-        LOG_DEBUG("Clientlog start processes query");
-        processes_Handle hProcesses = clog_processes_StartQuery(&arena);
-        if (!first) clog_ArenaAppend(&arena, "\n");
-        first = 0;
-        RUN(clog_processes_EndAppendQuery, hProcesses, &arena);
-    }
+    // measure its own work as high CPU usage; processes sits between its neighbours
+    // in this list so the window is spent idle instead.
+    CLOG_SECTIONS(CLOG_RUN_SECTION)
+#undef CLOG_RUN_SECTION
 
-    SECTION("runningservices", clog_runningservices, arena);
-    SECTION("eventlog", clog_eventlog, 5, arena);
-    SECTION("applications", clog_applications, arena);
-    SECTION("dotnet", clog_dotnet, arena);
-    SECTION("windows_features", clog_windows_features, cfgCachePath, arena);
-    SECTION("kbs", clog_kbs, arena);
-    SECTION("certificates", clog_certificates, arena);
-    SECTION("registry", clog_registry, cfgCachePath, arena);
-    SECTION("reboots", clog_reboots, 5, arena);
-    SECTION("looptimes", clog_looptimes, arena);
-    SECTION("clientversion", clog_clientversion, arena);
-    SECTION("clock", clog_clock, arena);
-    SECTION("arena", clog_arena_usage, arena);
-#undef SECTION
+    // Reports on the real arena, so it runs here rather than on a section's private one.
+    if (!clog_read_section_config("arena").Disabled) {
+        if (!first) clog_ArenaAppend(&arena, "\n");
+        clog_arena_usage(arena);
+    }
 
     LOG_DEBUG("Clientlog mrsend\n");
     mrsend(mrmachine, (char *)arenaState->Start);

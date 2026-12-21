@@ -94,6 +94,7 @@ extern void ext_tests(int is_filter_enabled);
 extern void clear_cfg(void);
 extern void add_cfg(char *name, char *cfg);
 extern int get_cfg(char *name, char *b, size_t n, int line);
+extern long get_cfg_timeout(char *category);
 extern void read_cfg(char *cat, char *filename);
 extern const char *get_cfg_cache_path(void);
 extern void msg_add_clog_iframe(char *msg, size_t msgpos, size_t size, const char *clog_section, char *machine);

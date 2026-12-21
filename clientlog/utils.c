@@ -40,16 +40,12 @@ static VOID clog_utils_StripConfigComment(CHAR *line) {
 static BOOL clog_utils_IsConfigSection(const CHAR *line,
                                        const CHAR *sectionName) {
     CHAR expected[CLOG_CONFIG_MAX_LINE];
-    CHAR clientlogExpected[CLOG_CONFIG_MAX_LINE];
 
     if (line == NULL || sectionName == NULL)
         return FALSE;
 
-    snprintf(expected, sizeof(expected), "[%s]", sectionName);
-    snprintf(clientlogExpected, sizeof(clientlogExpected), "[clientlog:%s]",
-             sectionName);
-    return _stricmp(line, expected) == 0 ||
-           _stricmp(line, clientlogExpected) == 0;
+    snprintf(expected, sizeof(expected), "[clientlog:%s]", sectionName);
+    return _stricmp(line, expected) == 0;
 }
 
 /**

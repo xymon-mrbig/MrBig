@@ -38,8 +38,22 @@ void clear_cfg(void)
 void add_cfg(char *name, char *cfg)
 {
 	struct config *c;
+	char key[200];
+	unsigned long seconds;
+	char extra;
+	int n;
 
 	if (debug > 1) mrlog("add_cfg(%s, %s)", name, cfg);
+	/* "timeout <seconds>" in any section is kept apart so that the
+	   section's own parser never sees it; see get_cfg_timeout() */
+	char *trimmed_cfg = cfg;
+	while (*trimmed_cfg == ' ' || *trimmed_cfg == '\t') trimmed_cfg++;
+	n = sscanf(trimmed_cfg, "timeout %lu %c", &seconds, &extra);
+	if (n == 1 || (n == 2 && extra == '#')) {
+		cfg = trimmed_cfg;
+		snprintf(key, sizeof key, "timeout:%s", name);
+		name = key;
+	}
 	for (c = conf; c && strcmp(name, c->name); c = c->next);
 	if (c == NULL) {
 		c = big_malloc("add_cfg", sizeof *c);
@@ -52,7 +66,7 @@ void add_cfg(char *name, char *cfg)
 	snprcat(c->cfg, CFG_MAX, "%s\n", cfg);
 }
 
-int get_cfg(char *name, char *b, size_t n, int line)
+static int get_cfg_internal(char *name, char *b, size_t n, int line, int log_missing)
 {
 	struct config *c;
 	char *p, *q;
@@ -64,7 +78,7 @@ int get_cfg(char *name, char *b, size_t n, int line)
 
 	for (c = conf; c && strcmp(name, c->name); c = c->next);
 	if (c == NULL) {
-		if (debug) mrlog("get_cfg can't find key %s", name);
+		if (debug && log_missing) mrlog("get_cfg can't find key %s", name);
 		return 0;
 	}
 
@@ -91,6 +105,27 @@ int get_cfg(char *name, char *b, size_t n, int line)
 	}
 	if (debug > 1) mrlog("get_cfg returns %d (%s)", retval, b);
 	return retval;
+}
+
+int get_cfg(char *name, char *b, size_t n, int line)
+{
+	return get_cfg_internal(name, b, n, line, 1);
+}
+
+/* Timeout in seconds from a "timeout <seconds>" line in [category], or -1 if there is none */
+long get_cfg_timeout(char *category)
+{
+	char key[200], b[100];
+	unsigned long seconds;
+	long timeout = -1;
+	int line;
+
+	snprintf(key, sizeof key, "timeout:%s", category);
+	for (line = 0; get_cfg_internal(key, b, sizeof b, line, 0); line++) {
+		if (sscanf(b, " timeout %lu", &seconds) == 1)
+			timeout = seconds > 0x7fffffffUL ? 0x7fffffffL : (long)seconds;
+	}
+	return timeout;
 }
 
 static void chomp(char *p)

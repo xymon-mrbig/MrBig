@@ -234,7 +234,7 @@ void ext_tests(int is_filter_enabled)
 	char cfgfile[1024], cmd[1024], *p;
 	STARTUPINFO si;
 	PROCESS_INFORMATION pi;
-	DWORD n;
+	DWORD n, t0;
 	int i;
 
 	if (debug > 1) mrlog("ext_tests()");
@@ -254,6 +254,7 @@ void ext_tests(int is_filter_enabled)
 		}
 		ZeroMemory(&si, sizeof si);
 		ZeroMemory(&pi, sizeof pi);
+		t0 = GetTickCount();
 		if (CreateProcess(NULL, cmd, NULL, NULL, FALSE,
 				CREATE_NO_WINDOW|DETACHED_PROCESS,
 				NULL, NULL, &si, &pi)) {
@@ -267,6 +268,7 @@ void ext_tests(int is_filter_enabled)
 			}
 			CloseHandle(pi.hProcess);
 			CloseHandle(pi.hThread);
+			mrlog("Ext test took %lu ms: %s", (unsigned long)(GetTickCount() - t0), cmd);
 		} else {
 			mrlog("CreateProcess failed");
 		}

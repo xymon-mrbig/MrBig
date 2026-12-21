@@ -298,6 +298,8 @@ static void kbs_scanRegistryUninstall(clog_Arena *scratch, TreeSet **kbs, const 
     RegCloseKey(hUninstall);
 }
 
+#define KBS_WMI_NEXT_TIMEOUT_MS 10000
+
 void clog_kbs(clog_Arena scratch) {
     TreeSet *kbs = NULL;
 
@@ -345,14 +347,16 @@ void clog_kbs(clog_Arena scratch) {
     status = services->lpVtbl->ExecQuery(
         services, L"WQL",
         L"SELECT HotFixID, InstalledOn FROM Win32_QuickFixEngineering",
-        WBEM_FLAG_FORWARD_ONLY, NULL, &enumerator);
+        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &enumerator);
     HANDLE_COM_ALLOCATION(enumerator);
 
     while (1) {
         IWbemClassObject *obj = NULL;
         ULONG returned = 0;
 
-        status = enumerator->lpVtbl->Next(enumerator, WBEM_INFINITE, 1, &obj,
+        // A bounded wait keeps a stuck WMI provider from blocking this thread forever;
+        // a timeout returns no object, which ends the loop and falls back to the registry scan.
+        status = enumerator->lpVtbl->Next(enumerator, KBS_WMI_NEXT_TIMEOUT_MS, 1, &obj,
                                           &returned);
 
         if (returned == 0 || FAILED(status)) {

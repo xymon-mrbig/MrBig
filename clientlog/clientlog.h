@@ -20,6 +20,28 @@ char **clog_get_start_argv(void);
 void clientlog(char *mrmachine, void (*mrsend)(char *machine, char *message),
                void (*mrlog)(char *fmt, ...), const char *cfgCachePath);
 
+/* watchdog: run a function on a worker thread with a timeout, contained against crashes */
+#define CLOG_TASK_OK 0
+#define CLOG_TASK_TIMEOUT 1
+#define CLOG_TASK_CRASHED 2
+#define CLOG_TASK_STARTFAIL 3
+typedef void (*clog_TaskFn)(void *ctx);
+/* timeoutMs == 0 means no timeout (crashes are still contained).
+ * detail: timeout in ms, exception code or errno depending on the result. */
+int clog_RunWithTimeout(const char *name, DWORD timeoutMs, clog_TaskFn fn, void *ctx, DWORD *detail);
+void clog_WatchdogInstall(void);
+int clog_ResolveAddr(void *addr, char *path, size_t pathSize, unsigned long *off, ULONGLONG *vma);
+int clog_UnwindStack(CONTEXT *ctx, void **frames, int max); // frames[0] = fault address, rest = call sites
+int clog_FormatAddr(char *buf, size_t size, void *addr); // "module+0xOFF (0xVMA)", VMA is for addr2line
+const char *clog_ExceptionName(DWORD code);
+extern char clog_LastCrashInfo[640]; // fault location and backtrace of the last crashed task
+/* Optional hooks set by the host: configured default timeout in ms for clientlog
+ * sections (return (DWORD)-1 if unconfigured), and an always-on error logger. */
+extern DWORD (*clog_timeout_lookup)(const char *name);
+extern void (*clog_errlog)(char *fmt, ...);
+#define CLOG_TIMEOUT_UNSET ((DWORD)-1)
+#define CLOG_DEFAULT_TIMEOUT_S 60
+
 /* utils */
 LPSTR clog_utils_ClampString(LPSTR str, LPSTR out, size_t outSize);
 LPSTR clog_utils_PrettyBytes(ULONGLONG bytes, DWORD target, LPSTR out);

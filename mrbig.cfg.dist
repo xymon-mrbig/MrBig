@@ -52,6 +52,17 @@ display 10.0.4.5
 # How old messages are we interested in (default: 3600 seconds)
 #msgage 36000
 
+# Every test and clientlog section runs under a watchdog: if it hangs longer
+# than its timeout it is terminated and skipped, and if it crashes only that
+# test is lost, so the main loop always keeps running.
+# Put "timeout <seconds>" in the test's own section, e.g. [wmi], [ext], [disk],
+# [procs], [svcs], [msgs], [cpu], [memory], [ntp_skew]. Clientlog sections must be
+# written [clientlog:<section>], e.g. [clientlog:eventlog]; [clientlog] sets the
+# default for all of them. A "timeout <seconds>" line here, outside any section,
+# applies to everything without its own. 0 = no limit.
+# Built-in default: 60 seconds (900 for ext).
+#timeout 60
+
 # Where ext tests leave their status files. If this is not set,
 # the ext tests won't run at all. List the commands to run in
 # ext.cfg, and they will be run each time the client processes
@@ -69,6 +80,7 @@ pickupdir C:\temp\pickup
 
 # The [disk] section is to specify alarm levels that apply only
 # to one file system.
+# "timeout <seconds>" also works here, as in all other test sections.
 # This section can also be put in the disk.cfg file.
 # Format:
 # Filesystem	yellow	red

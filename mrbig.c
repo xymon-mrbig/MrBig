@@ -454,6 +454,19 @@ static void free_grace(void)
         }
 }
 
+#define EXT_TESTS_TIMEOUT_S 300
+
+/* Timeout for a test or clientlog section, from "timeout <seconds>" in its own [section]
+   of the config, else a plain "timeout <seconds>" line at the top. 0 means no limit. */
+static DWORD lookup_timeout_ms(const char *name)
+{
+	long seconds = get_cfg_timeout((char *)name);
+
+	if (seconds < 0) seconds = get_cfg_timeout("mrbig");
+	if (seconds < 0) return CLOG_TIMEOUT_UNSET;
+	return seconds > (long)(MAXDWORD / 1000) ? 0 : (DWORD)seconds * 1000;
+}
+
 static time_t lookup_grace(char *test)
 {
         struct gracetime *gt;
@@ -948,79 +961,164 @@ void mrsend_clientlog(char *machine, char *message) {
 #define DWORD_REG uint32_t
 #endif
 
-static volatile int double_fault = 0;
+static volatile LONG crash_reports = 0;
+#define MAX_CRASH_REPORTS 5
+
+static ULONGLONG crash_vmas[40];
+static int crash_nvmas;
+
+static void crash_addr(FILE *f, const char *label, void *addr) {
+	char buf[MAX_PATH + 64], path[MAX_PATH], self[MAX_PATH];
+	unsigned long off;
+	ULONGLONG vma;
+
+	clog_FormatAddr(buf, sizeof buf, addr);
+	fprintf(f, "%s%s\n", label, buf);
+	/* remember addresses inside our own exe for the addr2line command line */
+	if (crash_nvmas < 40 && clog_ResolveAddr(addr, path, sizeof path, &off, &vma) && vma != 0 &&
+	    GetModuleFileName(NULL, self, sizeof self) && !_stricmp(path, self) &&
+	    (crash_nvmas == 0 || crash_vmas[crash_nvmas - 1] != vma))
+		crash_vmas[crash_nvmas++] = vma;
+}
+
 static LONG CALLBACK
 VectoredExceptionHandler(PEXCEPTION_POINTERS ExceptionInfo) {
 	EXCEPTION_RECORD* e = ExceptionInfo->ExceptionRecord;
 	CONTEXT* ctx = ExceptionInfo->ContextRecord;
-	DWORD_REG frame;
-	DWORD_REG prevframe;
-	DWORD_REG ret;
+	void *frames[32];
+	int nframes;
+	const char *name;
+	char label[48];
 	int i;
 	FILE* f;
+	char self[MAX_PATH];
+	char crash_path[MAX_PATH + 20];
 	time_t t;
 
-	if (double_fault != 0)
+	/* First-chance handler: ignore informational/warning codes and C++ exceptions,
+	   which are routinely raised and handled. */
+	if ((e->ExceptionCode >> 30) != 3 || e->ExceptionCode == 0xE06D7363)
 		return EXCEPTION_CONTINUE_SEARCH;
-	double_fault = 1;
+	if (InterlockedIncrement(&crash_reports) > MAX_CRASH_REPORTS)
+		return EXCEPTION_CONTINUE_SEARCH;
 
-	f = fopen("c:\\mrbig_crash.txt", "a");
+	crash_path[0] = '\0';
+	if (GetModuleFileName(NULL, self, sizeof self)) {
+		char *sep = strrchr(self, '\\');
+		if (sep) {
+			*sep = '\0';
+			snprintf(crash_path, sizeof crash_path, "%s\\mrbig_crash.txt", self);
+			*sep = '\\';
+		}
+	}
+	f = fopen(crash_path[0] ? crash_path : "c:\\mrbig_crash.txt", "a");
 	if (!f)
 		return EXCEPTION_CONTINUE_SEARCH;
 
 	t = time(NULL);
-	fprintf(f, "MrBig detected an unhandled Exception at %s", ctime(&t));
-	fprintf(f, "ExceptionCode: 0x%08X\n", (unsigned int)e->ExceptionCode);
-	fprintf(f, "ExceptionFlags: 0x%08X\n", (unsigned int)e->ExceptionFlags);
-	fprintf(f, "ExceptionAddress: 0x%p\n", e->ExceptionAddress);
-	fprintf(f, "NumberParameters: 0x%08X\n", (unsigned int)e->NumberParameters);
-	for (i = 0; i < e->NumberParameters; i++) {
-		fprintf(f, "ExceptionInformation[%i]: 0x%08X\n", i, (unsigned int)e->ExceptionInformation[i]);
+	crash_nvmas = 0;
+	name = clog_ExceptionName(e->ExceptionCode);
+	fprintf(f, "\nMrBig detected an exception at %s", ctime(&t));
+	fprintf(f, "Version: %s, thread %lu\n", VERSION, (unsigned long)GetCurrentThreadId());
+	fprintf(f, "ExceptionCode: 0x%08X (%s)\n", (unsigned int)e->ExceptionCode, name ? name : "unknown");
+	crash_addr(f, "ExceptionAddress: ", e->ExceptionAddress);
+	if ((e->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || e->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
+	    e->NumberParameters >= 2) {
+		fprintf(f, "Fault: %s address 0x%p\n",
+		        e->ExceptionInformation[0] == 0 ? "reading" : e->ExceptionInformation[0] == 1 ? "writing" : "executing",
+		        (void*)e->ExceptionInformation[1]);
 	}
-
-	fprintf(f, "CALL STACK:\n");
-	fprintf(f, "crash: 0x%p\n", e->ExceptionAddress);
 
 #ifdef _WIN64
-	frame = ctx->Rbp;
+	fprintf(f, "Registers: rip=%p rsp=%p rbp=%p rax=%p rbx=%p rcx=%p rdx=%p\n",
+	        (void*)ctx->Rip, (void*)ctx->Rsp, (void*)ctx->Rbp, (void*)ctx->Rax, (void*)ctx->Rbx,
+	        (void*)ctx->Rcx, (void*)ctx->Rdx);
 #else
-	frame = ctx->Ebp;
+	fprintf(f, "Registers: eip=%p esp=%p ebp=%p eax=%p ebx=%p ecx=%p edx=%p\n",
+	        (void*)ctx->Eip, (void*)ctx->Esp, (void*)ctx->Ebp, (void*)ctx->Eax, (void*)ctx->Ebx,
+	        (void*)ctx->Ecx, (void*)ctx->Edx);
 #endif
 
-	for (i = 0; i < 32; i++) {
-		fflush(f);
-		if (frame < 0x1000) {
-			fprintf(f, "frame %p looks invalid. stop.\n", (void*)frame);
-			break;
-		}
-		prevframe = *(DWORD_REG*)frame;
-		ret = *(((DWORD_REG*)frame) + 1);
-		fprintf(f, "frame %p (called from %p) (%p, %p, %p, %p)\n", (void*)frame, (void*)ret,
-		      (void*)*(((DWORD_REG*)frame) + 2),
-		      (void*)*(((DWORD_REG*)frame) + 3),
-		      (void*)*(((DWORD_REG*)frame) + 4),
-		      (void*)*(((DWORD_REG*)frame) + 5));
-		frame = prevframe;
+	fprintf(f, "CALL STACK:\n");
+	nframes = clog_UnwindStack(ctx, frames, 32);
+	for (i = 0; i < nframes; i++) {
+		snprintf(label, sizeof label, i == 0 ? "  crash: " : "  #%d called from ", i - 1);
+		crash_addr(f, label, frames[i]);
 	}
 
-	fprintf(f, "CONTEXT:\n");
-	for (i = 0; i < sizeof(CONTEXT); i += 4) {
-		fprintf(f, " %08X", *(uint32_t*)((uintptr_t)ctx + i));
-		if ((i % 32) == 28)
-			fprintf(f, "\n");
+	if (crash_nvmas > 0 && GetModuleFileName(NULL, self, sizeof self)) {
+		const char *filename = strrchr(self, '\\');
+		filename = filename ? filename + 1 : self;
+		fprintf(f, "To resolve (use the exact exe that crashed, with debug info):\n  addr2line -p -f -C -e \"%s\"", filename);
+		for (i = 0; i < crash_nvmas; i++)
+			fprintf(f, " 0x%llX", crash_vmas[i]);
+		fprintf(f, "\n");
 	}
-	fprintf(f, "\n");
 	fclose(f);
 
 	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct test_run {
+	void (*fn)(void);
 };
 
-#define TIMED_TEST(name, call) \
-	do { \
-		DWORD t0_ = GetTickCount(); \
-		call; \
-		clog_looptime_record(name, GetTickCount() - t0_); \
-	} while (0)
+/* The worker may be abandoned after a timeout, so it owns (and frees) its context. */
+static void test_trampoline(void *p)
+{
+	void (*fn)(void) = ((struct test_run *)p)->fn;
+
+	free(p);
+	fn();
+}
+
+static void ext_tests_thunk(void)
+{
+	ext_tests(is_ext_filter_enabled);
+}
+
+/*
+ * Run one test on a worker thread. If it hangs for longer than its timeout
+ * (see "timeout" in mrbig.cfg) or crashes, it is abandoned so that the main
+ * loop keeps going. status_name, if set, gets a yellow status explaining why.
+ */
+static void run_test(char *name, char *cfg_section, char *status_name, void (*fn)(void), unsigned long default_timeout_s)
+{
+	struct test_run *run = malloc(sizeof *run);
+	DWORD timeout_ms = lookup_timeout_ms(cfg_section);
+	DWORD t0 = GetTickCount();
+	DWORD detail = 0;
+	char msg[256];
+	int result;
+
+	if (timeout_ms == CLOG_TIMEOUT_UNSET) timeout_ms = default_timeout_s * 1000;
+
+	if (run == NULL) return;
+	run->fn = fn;
+	result = clog_RunWithTimeout(name, timeout_ms, test_trampoline, run, &detail);
+	if (result == CLOG_TASK_STARTFAIL) free(run);
+	clog_looptime_record(name, GetTickCount() - t0);
+	if (result == CLOG_TASK_OK) return;
+
+	switch (result) {
+	case CLOG_TASK_TIMEOUT:
+		snprintf(msg, sizeof msg, "&yellow The %s test timed out after %lu s and was skipped\n",
+			name, (unsigned long)(detail / 1000));
+		break;
+	case CLOG_TASK_CRASHED:
+		snprintf(msg, sizeof msg, "&yellow The %s test crashed (exception 0x%08lX) and was skipped\n",
+			name, (unsigned long)detail);
+		break;
+	default:
+		snprintf(msg, sizeof msg, "&yellow The %s test could not be started (error %lu)\n",
+			name, (unsigned long)detail);
+		break;
+	}
+	mrlog("%s", msg);
+	if (status_name) mrsend(mrmachine, status_name, "yellow", msg);
+}
+
+#define TIMED_TEST(name, section, status, fn) run_test(name, section, status, fn, CLOG_DEFAULT_TIMEOUT_S)
 
 void mrbig(void)
 {
@@ -1069,40 +1167,42 @@ void mrbig(void)
 			snprcat(now, sizeof now, " [%s]", hostname);
 		}
 
+		clog_timeout_lookup = &lookup_timeout_ms;
+		clog_errlog = &mrlog;
 		clientlog(mrmachine, &mrsend_clientlog,
 			  debug ? &mrlog : (void (*)(char *,...))NULL,
 			  get_cfg_cache_path());
         check_chunks("after clientlog test");
 
-		TIMED_TEST("cpu", cpu());
+		TIMED_TEST("cpu", "cpu", "cpu", cpu);
 		check_chunks("after cpu test");
 
-		TIMED_TEST("disk", disk());
+		TIMED_TEST("disk", "disk", "disk", disk);
 		check_chunks("after disk test");
 
-		TIMED_TEST("memory", memory());
+		TIMED_TEST("memory", "memory", "memory", memory);
 		check_chunks("after memory test");
 
-		TIMED_TEST("msgs", msgs());
+		TIMED_TEST("msgs", "msgs", "msgs", msgs);
 		check_chunks("after msgs test");
 
 		if (get_option("ntp", 0)) {
-			TIMED_TEST("ntp_skew", ntp_skew());
+			TIMED_TEST("ntp_skew", "ntp_skew", "ntp-skew", ntp_skew);
 			check_chunks("after ntp_skew test");
 		} else if (debug > 0) {
 			mrlog("ntp_skew disabled (enable with 'option ntp')");
 		}
 
-		TIMED_TEST("procs", procs());
+		TIMED_TEST("procs", "procs", "procs", procs);
 		check_chunks("after procs test");
 
-		TIMED_TEST("svcs", svcs());
+		TIMED_TEST("svcs", "svcs", "svcs", svcs);
 		check_chunks("after svcs test");
 
-		TIMED_TEST("wmi", wmi());
+		TIMED_TEST("wmi", "wmi", NULL, wmi);
 		check_chunks("after wmi test");
 
-		if (pickupdir[0]) TIMED_TEST("ext_tests", ext_tests(is_ext_filter_enabled));
+		if (pickupdir[0]) run_test("ext_tests", "ext", NULL, ext_tests_thunk, EXT_TESTS_TIMEOUT_S);
 
 		lastrun = t;
 		t = time(NULL);

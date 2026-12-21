@@ -6,6 +6,11 @@
     100%. CPUTIME is the total user+kernel CPU time used by the process
     (h:mm:ss), also resolved for protected/system processes; "-" if unknown.
 
+2026-12-17 crash log next to the exe
+    The crash report is now written to mrbig_crash.txt in the directory of the
+    mrbig exe instead of c:\mrbig_crash.txt. It falls back to c:\ only if the
+    exe path cannot be determined.
+
 2026-12-16 clientlog dotnet & windows_features
     Add new clientlog sections dotnet and windows_features to report installed
     .NET versions and Windows features.
@@ -15,6 +20,17 @@
     mrbig.exe/mrbig64.exe if it imports the UCRT, which is missing on
     Windows 2008 R2. The check only runs when REQUIRE_MSVCRT=1, which CI
     sets; local builds are unaffected.
+
+2026-12-14 per-test timeouts and crash containment
+    Each status test (cpu, disk, memory, msgs, ntp_skew, procs, svcs, wmi,
+    ext_tests) and each clientlog section now runs on its own worker thread.
+    A test that hangs past its timeout is terminated and skipped, and a test
+    that crashes only loses that test, so the main loop keeps running.
+    Timed out status tests report yellow; clientlog sections report the reason
+    in their section. Configure with "timeout <seconds>" in the test's own
+    section ([wmi], [ext], [disk], [clientlog:eventlog], ...) in mrbig.cfg or
+    minicfg config, or at the top level for all (0 = no limit).
+    Default 60 s (300 s for ext).
 
 2026-12-10 clientlog SHA-256 certificate fingerprint
     Add Finger Print SHA256 as a 64-character hexadecimal digest of the
@@ -94,7 +110,7 @@
 
 2026-09-28 Add clientlog event log channel configuration
     Disable Application, Setup, or System event log monitoring with a disable
-    directive under [clientlog:eventlog] or [eventlog]. Settings are read from
+    directive under [clientlog:eventlog]. Settings are read from
     both the remote cfg.cache and local mrbig.cfg. Share section parsing with
     registry config loading, which reads cached configuration with a Sysnative
     fallback.
